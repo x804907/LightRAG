@@ -111,3 +111,28 @@ DEFAULT_OLLAMA_MODEL_TAG = "latest"
 DEFAULT_OLLAMA_MODEL_SIZE = 7365960935
 DEFAULT_OLLAMA_CREATED_AT = "2024-01-15T00:00:00Z"
 DEFAULT_OLLAMA_DIGEST = "sha256:lightrag"
+
+# Incremental Indexing and Manifest Configuration
+DEFAULT_ENABLE_INCREMENTAL_INDEXING = False
+"""Whether to enable incremental indexing. When enabled, only changed chunks will be reprocessed."""
+
+DEFAULT_ENABLE_EVIDENCE_TRACE = False
+"""Whether to enable evidence tracing during queries. When enabled, query results include detailed evidence."""
+
+DEFAULT_MANIFEST_VERSION = 1
+"""Current version of the manifest data structure."""
+
+DEFAULT_CLEANUP_ORPHAN_ENTITIES = True
+"""Whether to automatically clean up orphan entities (entities with no source chunks) during deletion."""
+
+DEFAULT_CLEANUP_ORPHAN_RELATIONS = True
+"""Whether to automatically clean up orphan relations (relations with no source chunks) during deletion."""
+
+RELATION_KEY_SEPARATOR = "|"
+"""Separator used when storing relation keys as strings (sorted: "src|tgt")."""
+
+DEFAULT_INCREMENTAL_INDEX_LOCK_TIMEOUT = 300
+"""Default timeout in seconds for incremental indexing locks."""
+
+DEFAULT_MAX_MANIFEST_RETRY_ATTEMPTS = 3
+"""Maximum number of retry attempts for manifest operations."""

@@ -958,3 +958,290 @@ class QueryContextResult:
     def reference_list(self) -> List[Dict[str, str]]:
         """Convenient property to extract reference list from raw_data."""
         return self.raw_data.get("data", {}).get("references", [])
+
+
+class ChunkChangeType(str, Enum):
+    """Type of chunk change detected during incremental indexing."""
+
+    NEW = "new"
+    MODIFIED = "modified"
+    DELETED = "deleted"
+    UNCHANGED = "unchanged"
+
+
+@dataclass
+class ChunkManifest:
+    """
+    Manifest entry for a single text chunk.
+
+    Tracks the state of a chunk for incremental indexing and minimal updates.
+
+    Attributes:
+        chunk_id: Unique identifier for the chunk
+        doc_id: ID of the document this chunk belongs to
+        content_hash: MD5 hash of the chunk content for change detection
+        token_count: Number of tokens in this chunk
+        chunk_order_index: Index of this chunk within its document
+        entity_names: List of entity names extracted from this chunk
+        relation_keys: List of relation keys (sorted tuple as string: "src|tgt")
+        embedding_id: ID in vector storage (usually same as chunk_id)
+        created_at: ISO timestamp when this chunk was first indexed
+        updated_at: ISO timestamp when this chunk was last updated
+        version: Version number for optimistic concurrency control
+        file_path: File path of the source document
+    """
+
+    chunk_id: str
+    doc_id: str
+    content_hash: str
+    token_count: int
+    chunk_order_index: int
+    entity_names: List[str] = field(default_factory=list)
+    relation_keys: List[str] = field(default_factory=list)
+    embedding_id: str | None = None
+    created_at: str = ""
+    updated_at: str = ""
+    version: int = 1
+    file_path: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ChunkManifest":
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+@dataclass
+class DocumentManifest:
+    """
+    Manifest entry for a document.
+
+    Tracks the state of a document for incremental indexing.
+
+    Attributes:
+        doc_id: Unique identifier for the document
+        content_hash: MD5 hash of the full document content
+        chunk_ids: List of chunk IDs belonging to this document (in order)
+        entity_names: All unique entity names across all chunks
+        relation_keys: All unique relation keys across all chunks
+        chunks_count: Total number of chunks
+        created_at: ISO timestamp when this document was first indexed
+        updated_at: ISO timestamp when this document was last updated
+        version: Version number for optimistic concurrency control
+        file_path: File path of the document
+        content_length: Length of document content in characters
+    """
+
+    doc_id: str
+    content_hash: str
+    chunk_ids: List[str] = field(default_factory=list)
+    entity_names: List[str] = field(default_factory=list)
+    relation_keys: List[str] = field(default_factory=list)
+    chunks_count: int = 0
+    created_at: str = ""
+    updated_at: str = ""
+    version: int = 1
+    file_path: str = ""
+    content_length: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DocumentManifest":
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+@dataclass
+class ChunkChangeInfo:
+    """
+    Information about a chunk change detected during incremental indexing.
+
+    Attributes:
+        chunk_id: ID of the changed chunk
+        change_type: Type of change (new, modified, deleted, unchanged)
+        old_hash: Content hash before change (for modified/deleted)
+        new_hash: Content hash after change (for new/modified)
+        old_entities: Entities before change
+        new_entities: Entities after change
+        old_relations: Relations before change
+        new_relations: Relations after change
+        old_chunk_manifest: Old chunk manifest if exists
+    """
+
+    chunk_id: str
+    change_type: ChunkChangeType
+    old_hash: str | None = None
+    new_hash: str | None = None
+    old_entities: List[str] = field(default_factory=list)
+    new_entities: List[str] = field(default_factory=list)
+    old_relations: List[str] = field(default_factory=list)
+    new_relations: List[str] = field(default_factory=list)
+    old_chunk_manifest: ChunkManifest | None = None
+
+
+@dataclass
+class ChunkEvidence:
+    """
+    Evidence for a retrieved chunk during query.
+
+    Attributes:
+        chunk_id: ID of the chunk
+        score: Similarity score from vector search
+        content_preview: Preview of the chunk content
+        doc_id: Document ID this chunk belongs to
+        file_path: File path of the source document
+        chunk_order_index: Index within the document
+        rerank_score: Reranking score if applicable
+    """
+
+    chunk_id: str
+    score: float
+    content_preview: str = ""
+    doc_id: str = ""
+    file_path: str = ""
+    chunk_order_index: int = 0
+    rerank_score: float | None = None
+
+
+@dataclass
+class EntityEvidence:
+    """
+    Evidence for a retrieved entity during query.
+
+    Attributes:
+        entity_name: Name of the entity
+        score: Relevance score
+        description: Entity description
+        entity_type: Type of entity
+        source_chunk_ids: Chunk IDs that contributed to this entity
+        file_paths: File paths of source documents
+    """
+
+    entity_name: str
+    score: float
+    description: str = ""
+    entity_type: str = ""
+    source_chunk_ids: List[str] = field(default_factory=list)
+    file_paths: List[str] = field(default_factory=list)
+
+
+@dataclass
+class RelationEvidence:
+    """
+    Evidence for a retrieved relation during query.
+
+    Attributes:
+        src_entity: Source entity name
+        tgt_entity: Target entity name
+        score: Relevance score
+        description: Relation description
+        keywords: Keywords describing the relation
+        source_chunk_ids: Chunk IDs that contributed to this relation
+        weight: Edge weight in the graph
+    """
+
+    src_entity: str
+    tgt_entity: str
+    score: float
+    description: str = ""
+    keywords: List[str] = field(default_factory=list)
+    source_chunk_ids: List[str] = field(default_factory=list)
+    weight: float = 1.0
+
+
+@dataclass
+class GraphPath:
+    """
+    A path through the knowledge graph during query expansion.
+
+    Attributes:
+        path: List of nodes/edges in order: [entity1, relation1, entity2, relation2, ...]
+        total_score: Combined score for the path
+        supporting_chunk_ids: Chunks that support this path
+        depth: Path depth (number of hops)
+    """
+
+    path: List[str] = field(default_factory=list)
+    total_score: float = 0.0
+    supporting_chunk_ids: List[str] = field(default_factory=list)
+    depth: int = 0
+
+
+@dataclass
+class EvidenceTrace:
+    """
+    Complete evidence trace for a query result.
+
+    This allows users to trace exactly which chunks, entities, and relations
+    contributed to the answer, helping verify if the answer is accurate.
+
+    Attributes:
+        query: The original query string
+        query_mode: Query mode used (local, global, hybrid, naive, mix)
+        chunks: List of chunk evidences with scores
+        entities: List of entity evidences with scores
+        relations: List of relation evidences with scores
+        graph_paths: List of graph paths used for expansion
+        reference_sources: Final list of reference sources for citation
+        generated_at: ISO timestamp when this trace was generated
+        latency_ms: Query latency in milliseconds
+    """
+
+    query: str = ""
+    query_mode: str = ""
+    chunks: List[ChunkEvidence] = field(default_factory=list)
+    entities: List[EntityEvidence] = field(default_factory=list)
+    relations: List[RelationEvidence] = field(default_factory=list)
+    graph_paths: List[GraphPath] = field(default_factory=list)
+    reference_sources: List[Dict[str, Any]] = field(default_factory=list)
+    generated_at: str = ""
+    latency_ms: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "query": self.query,
+            "query_mode": self.query_mode,
+            "chunks": [asdict(c) for c in self.chunks],
+            "entities": [asdict(e) for e in self.entities],
+            "relations": [asdict(r) for r in self.relations],
+            "graph_paths": [asdict(p) for p in self.graph_paths],
+            "reference_sources": self.reference_sources,
+            "generated_at": self.generated_at,
+            "latency_ms": self.latency_ms,
+        }
+
+
+@dataclass
+class IncrementalIndexResult:
+    """
+    Result of an incremental indexing operation.
+
+    Attributes:
+        doc_id: Document ID
+        status: Operation status (success, failed, skipped)
+        message: Status message
+        changes: List of chunk changes detected
+        new_chunks: Number of new chunks added
+        modified_chunks: Number of chunks modified
+        deleted_chunks: Number of chunks deleted
+        unchanged_chunks: Number of unchanged chunks
+        entities_added: Number of new entities added
+        entities_removed: Number of entities removed (orphaned)
+        relations_added: Number of new relations added
+        relations_removed: Number of relations removed (orphaned)
+    """
+
+    doc_id: str
+    status: Literal["success", "failed", "skipped"]
+    message: str = ""
+    changes: List[ChunkChangeInfo] = field(default_factory=list)
+    new_chunks: int = 0
+    modified_chunks: int = 0
+    deleted_chunks: int = 0
+    unchanged_chunks: int = 0
+    entities_added: int = 0
+    entities_removed: int = 0
+    relations_added: int = 0
+    relations_removed: int = 0
