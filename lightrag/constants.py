@@ -111,3 +111,80 @@ DEFAULT_OLLAMA_MODEL_TAG = "latest"
 DEFAULT_OLLAMA_MODEL_SIZE = 7365960935
 DEFAULT_OLLAMA_CREATED_AT = "2024-01-15T00:00:00Z"
 DEFAULT_OLLAMA_DIGEST = "sha256:lightrag"
+
+# Adaptive Retrieval Rerank configuration defaults
+DEFAULT_ENABLE_ADAPTIVE_WEIGHTS = True
+DEFAULT_ENABLE_CONTENT_DEDUP = True
+DEFAULT_ENABLE_EVIDENCE_TRACING = True
+
+# Default retrieval weights (for mixed mode)
+DEFAULT_VECTOR_WEIGHT = 0.4
+DEFAULT_ENTITY_WEIGHT = 0.35
+DEFAULT_RELATION_WEIGHT = 0.25
+
+# Query-type specific weights
+# Factoid: "who", "what", "when", "where" - more entity/relation focused
+DEFAULT_FACTOID_ENTITY_WEIGHT = 0.5
+DEFAULT_FACTOID_RELATION_WEIGHT = 0.35
+DEFAULT_FACTOID_VECTOR_WEIGHT = 0.15
+
+# Analytical: "why", "how", "explain" - more relation focused
+DEFAULT_ANALYTICAL_ENTITY_WEIGHT = 0.3
+DEFAULT_ANALYTICAL_RELATION_WEIGHT = 0.4
+DEFAULT_ANALYTICAL_VECTOR_WEIGHT = 0.3
+
+# Semantic: "tell me about", "similar to" - more vector focused
+DEFAULT_SEMANTIC_VECTOR_WEIGHT = 0.6
+DEFAULT_SEMANTIC_ENTITY_WEIGHT = 0.25
+DEFAULT_SEMANTIC_RELATION_WEIGHT = 0.15
+
+# Rerank and deduplication thresholds
+DEFAULT_MIN_SCORE_THRESHOLD = 0.1
+DEFAULT_CONTENT_SIMILARITY_THRESHOLD = 0.85
+DEFAULT_MAX_RETRIEVED_ITEMS = 200
+DEFAULT_MAX_FINAL_ITEMS = 50
+
+# Source diversity configuration
+DEFAULT_ENABLE_SOURCE_DIVERSITY = True
+DEFAULT_DIVERSITY_PENALTY = 0.1
+
+# Query type classification keywords
+FACTOID_KEYWORDS = {
+    "who", "what", "when", "where", "which", "whose", "whom",
+    "is", "are", "was", "were", "does", "do", "did",
+    "name", "list", "identify", "tell", "show",
+}
+ANALYTICAL_KEYWORDS = {
+    "why", "how", "explain", "analyze", "compare", "contrast",
+    "evaluate", "assess", "discuss", "describe", "summarize",
+    "reason", "cause", "effect", "impact", "consequence",
+    "relationship", "connection", "association",
+}
+SEMANTIC_KEYWORDS = {
+    "similar", "like", "related", "relevant",
+    "about", "tell me about", "information on",
+    "concept", "idea", "theory", "principle",
+}
+COMPARATIVE_KEYWORDS = {
+    "compare", "contrast", "difference", "better", "worse",
+    "versus", "vs", "between", "more", "less", "most", "least",
+}
+OPEN_ENDED_KEYWORDS = {
+    "opinion", "thought", "view", "perspective",
+    "insight", "reflection", "comment",
+}
+
+# Entity type priority for scoring
+ENTITY_TYPE_PRIORITY = {
+    "person": 1.2,
+    "organization": 1.15,
+    "location": 1.1,
+    "event": 1.05,
+    "concept": 1.0,
+    "method": 0.95,
+    "content": 0.9,
+    "data": 0.9,
+    "artifact": 0.85,
+    "naturalobject": 0.8,
+    "other": 0.7,
+}
