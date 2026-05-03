@@ -53,6 +53,10 @@ from lightrag.constants import (
     DEFAULT_SOURCE_IDS_LIMIT_METHOD,
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_FILE_PATH_MORE_PLACEHOLDER,
+    DEFAULT_ENABLE_INCREMENTAL_INDEXING,
+    DEFAULT_ENABLE_EVIDENCE_TRACE,
+    DEFAULT_CLEANUP_ORPHAN_ENTITIES,
+    DEFAULT_CLEANUP_ORPHAN_RELATIONS,
 )
 from lightrag.utils import get_env_value
 
@@ -83,6 +87,16 @@ from lightrag.base import (
     DeletionResult,
     OllamaServerInfos,
     QueryResult,
+    ChunkManifest,
+    DocumentManifest,
+    ChunkChangeType,
+    ChunkChangeInfo,
+    ChunkEvidence,
+    EntityEvidence,
+    RelationEvidence,
+    GraphPath,
+    EvidenceTrace,
+    IncrementalIndexResult,
 )
 from lightrag.namespace import NameSpace
 from lightrag.operate import (
@@ -92,6 +106,27 @@ from lightrag.operate import (
     kg_query,
     naive_query,
     rebuild_knowledge_from_chunks,
+)
+from lightrag.incremental import (
+    compute_content_hash,
+    make_relation_key,
+    get_document_manifest,
+    get_chunk_manifest,
+    get_chunk_manifests_batch,
+    create_document_manifest,
+    update_document_manifest,
+    create_chunk_manifest,
+    update_chunk_manifest_entities_relations,
+    delete_chunk_manifests,
+    detect_changes,
+    collect_entities_to_update,
+    collect_relations_to_update,
+    check_entity_is_orphan,
+    check_relation_is_orphan,
+    cleanup_orphan_entity,
+    cleanup_orphan_relation,
+    build_evidence_trace,
+    ManifestTransaction,
 )
 from lightrag.constants import GRAPH_FIELD_SEP
 from lightrag.utils import (
@@ -526,6 +561,45 @@ class LightRAG:
     ollama_server_infos: Optional[OllamaServerInfos] = field(default=None)
     """Configuration for Ollama server information."""
 
+    # Incremental Indexing and Manifest Configuration
+    # ---
+
+    enable_incremental_indexing: bool = field(
+        default_factory=lambda: get_env_value(
+            "ENABLE_INCREMENTAL_INDEXING",
+            DEFAULT_ENABLE_INCREMENTAL_INDEXING,
+            bool,
+        )
+    )
+    """Whether to enable incremental indexing. When enabled, only changed chunks will be reprocessed."""
+
+    enable_evidence_trace: bool = field(
+        default_factory=lambda: get_env_value(
+            "ENABLE_EVIDENCE_TRACE",
+            DEFAULT_ENABLE_EVIDENCE_TRACE,
+            bool,
+        )
+    )
+    """Whether to enable evidence tracing during queries. When enabled, query results include detailed evidence."""
+
+    cleanup_orphan_entities: bool = field(
+        default_factory=lambda: get_env_value(
+            "CLEANUP_ORPHAN_ENTITIES",
+            DEFAULT_CLEANUP_ORPHAN_ENTITIES,
+            bool,
+        )
+    )
+    """Whether to automatically clean up orphan entities (entities with no source chunks) during deletion."""
+
+    cleanup_orphan_relations: bool = field(
+        default_factory=lambda: get_env_value(
+            "CLEANUP_ORPHAN_RELATIONS",
+            DEFAULT_CLEANUP_ORPHAN_RELATIONS,
+            bool,
+        )
+    )
+    """Whether to automatically clean up orphan relations (relations with no source chunks) during deletion."""
+
     _storages_status: StoragesStatus = field(default=StoragesStatus.NOT_CREATED)
 
     def __post_init__(self):
@@ -736,6 +810,19 @@ class LightRAG:
             embedding_func=None,
         )
 
+        # Initialize manifest storage for incremental indexing
+        self.doc_manifest: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_DOC_MANIFEST,
+            workspace=self.workspace,
+            embedding_func=None,
+        )
+
+        self.chunk_manifest: BaseKVStorage = self.key_string_value_json_storage_cls(  # type: ignore
+            namespace=NameSpace.KV_STORE_CHUNK_MANIFEST,
+            workspace=self.workspace,
+            embedding_func=None,
+        )
+
         # Directly use llm_response_cache, don't create a new object
         hashing_kv = self.llm_response_cache
 
@@ -786,6 +873,8 @@ class LightRAG:
                 self.chunk_entity_relation_graph,
                 self.llm_response_cache,
                 self.doc_status,
+                self.doc_manifest,
+                self.chunk_manifest,
             ):
                 if storage:
                     # logger.debug(f"Initializing storage: {storage}")
@@ -810,6 +899,8 @@ class LightRAG:
                 ("chunk_entity_relation_graph", self.chunk_entity_relation_graph),
                 ("llm_response_cache", self.llm_response_cache),
                 ("doc_status", self.doc_status),
+                ("doc_manifest", self.doc_manifest),
+                ("chunk_manifest", self.chunk_manifest),
             ]
 
             # Finalize each storage individually to ensure one failure doesn't prevent others from closing
@@ -1995,6 +2086,52 @@ class LightRAG:
                                 if pipeline_status.get("cancellation_requested", False):
                                     raise PipelineCancelledException("User cancelled")
 
+                            # Incremental indexing check
+                            if self.enable_incremental_indexing:
+                                should_skip, changes = await self._process_incremental_document(
+                                    doc_id=doc_id,
+                                    content=content,
+                                    file_path=file_path,
+                                    chunks=chunks,
+                                    pipeline_status=pipeline_status,
+                                    pipeline_status_lock=pipeline_status_lock,
+                                )
+
+                                if should_skip:
+                                    processing_end_time = int(time.time())
+                                    await self.doc_status.upsert(
+                                        {
+                                            doc_id: {
+                                                "status": DocStatus.PROCESSED,
+                                                "chunks_count": len(chunks),
+                                                "chunks_list": list(chunks.keys()),
+                                                "content_summary": status_doc.content_summary,
+                                                "content_length": status_doc.content_length,
+                                                "created_at": status_doc.created_at,
+                                                "updated_at": datetime.now(
+                                                    timezone.utc
+                                                ).isoformat(),
+                                                "file_path": file_path,
+                                                "track_id": status_doc.track_id,
+                                                "metadata": {
+                                                    "processing_start_time": processing_start_time,
+                                                    "processing_end_time": processing_end_time,
+                                                },
+                                            }
+                                        }
+                                    )
+
+                                    await self._insert_done()
+
+                                    async with pipeline_status_lock:
+                                        log_message = f"Completed processing file {current_file_number}/{total_files}: {file_path} (incremental)"
+                                        logger.info(log_message)
+                                        pipeline_status["latest_message"] = log_message
+                                        pipeline_status["history_messages"].append(log_message)
+
+                                    file_extraction_stage_ok = True
+                                    return
+
                             # Process document in two stages
                             # Stage 1: Process text chunks and docs (parallel execution)
                             doc_status_task = asyncio.create_task(
@@ -2354,6 +2491,8 @@ class LightRAG:
                 self.relationships_vdb,
                 self.chunks_vdb,
                 self.chunk_entity_relation_graph,
+                self.doc_manifest,
+                self.chunk_manifest,
             ]
             if storage_inst is not None
         ]
@@ -3001,6 +3140,25 @@ class LightRAG:
                 else None,
                 "is_streaming": query_result.is_streaming,
             }
+
+            if self.enable_evidence_trace:
+                data = raw_data.get("data", {})
+                chunks = data.get("chunks", [])
+                entities = data.get("entities", [])
+                relationships = data.get("relationships", [])
+                references = data.get("references", [])
+
+                evidence_trace = build_evidence_trace(
+                    query=query,
+                    query_mode=param.mode,
+                    retrieved_chunks=chunks,
+                    retrieved_entities=entities,
+                    retrieved_relations=relationships,
+                    graph_paths=[],
+                    reference_sources=references,
+                )
+
+                raw_data["evidence_trace"] = evidence_trace.to_dict()
 
             return raw_data
 
@@ -4505,3 +4663,298 @@ class LightRAG:
         loop.run_until_complete(
             self.aexport_data(output_path, file_format, include_vector_data)
         )
+
+    async def _get_incremental_indexing_result(
+        self,
+        doc_id: str,
+        changes: List[ChunkChangeInfo],
+        entities_added: int = 0,
+        entities_removed: int = 0,
+        relations_added: int = 0,
+        relations_removed: int = 0,
+    ) -> IncrementalIndexResult:
+        """Build incremental indexing result from changes.
+
+        Args:
+            doc_id: Document ID
+            changes: List of chunk changes
+            entities_added: Number of new entities added
+            entities_removed: Number of orphan entities removed
+            relations_added: Number of new relations added
+            relations_removed: Number of orphan relations removed
+
+        Returns:
+            IncrementalIndexResult with statistics
+        """
+        new_count = sum(1 for c in changes if c.change_type == ChunkChangeType.NEW)
+        modified_count = sum(
+            1 for c in changes if c.change_type == ChunkChangeType.MODIFIED
+        )
+        deleted_count = sum(
+            1 for c in changes if c.change_type == ChunkChangeType.DELETED
+        )
+        unchanged_count = sum(
+            1 for c in changes if c.change_type == ChunkChangeType.UNCHANGED
+        )
+
+        return IncrementalIndexResult(
+            doc_id=doc_id,
+            status="success",
+            message=f"Processed {len(changes)} chunks: {new_count} new, {modified_count} modified, {deleted_count} deleted, {unchanged_count} unchanged",
+            changes=changes,
+            new_chunks=new_count,
+            modified_chunks=modified_count,
+            deleted_chunks=deleted_count,
+            unchanged_chunks=unchanged_count,
+            entities_added=entities_added,
+            entities_removed=entities_removed,
+            relations_added=relations_added,
+            relations_removed=relations_removed,
+        )
+
+    async def _process_incremental_document(
+        self,
+        doc_id: str,
+        content: str,
+        file_path: str,
+        chunks: Dict[str, Any],
+        pipeline_status: Dict[str, Any],
+        pipeline_status_lock: asyncio.Lock,
+    ) -> Tuple[bool, Optional[List[ChunkChangeInfo]]]:
+        """Process a document with incremental indexing.
+
+        This method:
+        1. Detects changes between existing and new document
+        2. Only processes changed chunks (new/modified)
+        3. Cleans up deleted chunks
+        4. Updates manifests
+
+        Args:
+            doc_id: Document ID
+            content: Full document content
+            file_path: File path
+            chunks: Dictionary of new chunks
+            pipeline_status: Pipeline status dictionary
+            pipeline_status_lock: Lock for pipeline status
+
+        Returns:
+            Tuple of (success, changes list or None)
+        """
+        if not self.enable_incremental_indexing:
+            return False, None
+
+        chunk_list_for_detection = [
+            {"content": v["content"], "tokens": v.get("tokens", 0)}
+            for v in chunks.values()
+        ]
+
+        changes, old_doc_manifest = await detect_changes(
+            doc_manifest_storage=self.doc_manifest,
+            chunk_manifest_storage=self.chunk_manifest,
+            doc_id=doc_id,
+            new_content=content,
+            new_chunks=chunk_list_for_detection,
+        )
+
+        all_unchanged = all(
+            c.change_type == ChunkChangeType.UNCHANGED for c in changes
+        )
+        if all_unchanged:
+            logger.info(
+                f"Document {doc_id} unchanged, skipping reprocessing (incremental indexing)"
+            )
+            return True, changes
+
+        new_chunks: Dict[str, Any] = {}
+        modified_chunks: Dict[str, Any] = {}
+        deleted_chunk_ids: List[str] = []
+
+        for change in changes:
+            if change.change_type == ChunkChangeType.NEW:
+                if change.chunk_id in chunks:
+                    new_chunks[change.chunk_id] = chunks[change.chunk_id]
+            elif change.change_type == ChunkChangeType.MODIFIED:
+                if change.chunk_id in chunks:
+                    modified_chunks[change.chunk_id] = chunks[change.chunk_id]
+            elif change.change_type == ChunkChangeType.DELETED:
+                deleted_chunk_ids.append(change.chunk_id)
+
+        logger.info(
+            f"Incremental indexing for {doc_id}: "
+            f"{len(new_chunks)} new, {len(modified_chunks)} modified, {len(deleted_chunk_ids)} deleted chunks"
+        )
+
+        async with ManifestTransaction(
+            doc_manifest_storage=self.doc_manifest,
+            chunk_manifest_storage=self.chunk_manifest,
+            doc_id=doc_id,
+        ) as tx:
+            try:
+                chunks_to_process = {**new_chunks, **modified_chunks}
+
+                if chunks_to_process:
+                    for chunk_id, chunk_data in chunks_to_process.items():
+                        is_new = chunk_id in new_chunks
+                        chunk_manifest = await create_chunk_manifest(
+                            chunk_manifest_storage=self.chunk_manifest,
+                            chunk_id=chunk_id,
+                            doc_id=doc_id,
+                            content=chunk_data["content"],
+                            token_count=chunk_data.get("tokens", 0),
+                            chunk_order_index=chunk_data.get("chunk_order_index", 0),
+                            file_path=file_path,
+                        )
+                        await tx.save_chunk_manifest(
+                            chunk_id, chunk_manifest, is_new=is_new
+                        )
+
+                    await self.chunks_vdb.upsert(chunks_to_process)
+                    await self.text_chunks.upsert(chunks_to_process)
+
+                    chunk_results = await self._process_extract_entities(
+                        chunks_to_process, pipeline_status, pipeline_status_lock
+                    )
+
+                    await merge_nodes_and_edges(
+                        chunk_results=chunk_results,
+                        knowledge_graph_inst=self.chunk_entity_relation_graph,
+                        entity_vdb=self.entities_vdb,
+                        relationships_vdb=self.relationships_vdb,
+                        global_config=asdict(self),
+                        full_entities_storage=self.full_entities,
+                        full_relations_storage=self.full_relations,
+                        doc_id=doc_id,
+                        pipeline_status=pipeline_status,
+                        pipeline_status_lock=pipeline_status_lock,
+                        llm_response_cache=self.llm_response_cache,
+                        entity_chunks_storage=self.entity_chunks,
+                        relation_chunks_storage=self.relation_chunks,
+                        current_file_number=0,
+                        total_files=1,
+                        file_path=file_path,
+                    )
+
+                    for i, (maybe_nodes, maybe_edges) in enumerate(chunk_results):
+                        chunk_id = list(chunks_to_process.keys())[i] if i < len(
+                            chunks_to_process
+                        ) else ""
+                        if not chunk_id:
+                            continue
+
+                        entity_names = list(maybe_nodes.keys()) if maybe_nodes else []
+                        relation_keys = [
+                            make_relation_key(k[0], k[1]) for k in maybe_edges.keys()
+                        ] if maybe_edges else []
+
+                        await update_chunk_manifest_entities_relations(
+                            chunk_manifest_storage=self.chunk_manifest,
+                            chunk_id=chunk_id,
+                            entity_names=entity_names,
+                            relation_keys=relation_keys,
+                        )
+
+                if deleted_chunk_ids:
+                    for chunk_id in deleted_chunk_ids:
+                        await tx.delete_chunk_manifest(chunk_id)
+
+                    await self.chunks_vdb.delete(deleted_chunk_ids)
+                    await self.text_chunks.delete(deleted_chunk_ids)
+
+                all_entity_names: Set[str] = set()
+                all_relation_keys: Set[str] = set()
+                for change in changes:
+                    if change.change_type in (
+                        ChunkChangeType.NEW,
+                        ChunkChangeType.MODIFIED,
+                        ChunkChangeType.UNCHANGED,
+                    ):
+                        chunk_manifest = await get_chunk_manifest(
+                            self.chunk_manifest, change.chunk_id
+                        )
+                        if chunk_manifest:
+                            all_entity_names.update(chunk_manifest.entity_names)
+                            all_relation_keys.update(chunk_manifest.relation_keys)
+
+                potential_orphan_entities: Set[str] = set()
+                potential_orphan_relations: Set[str] = set()
+                deleted_chunk_ids_set = set(deleted_chunk_ids)
+                for change in changes:
+                    if change.change_type == ChunkChangeType.DELETED:
+                        potential_orphan_entities.update(change.old_entities)
+                        potential_orphan_relations.update(change.old_relations)
+                    elif change.change_type == ChunkChangeType.MODIFIED:
+                        for entity in change.old_entities:
+                            if entity not in change.new_entities:
+                                potential_orphan_entities.add(entity)
+                        for relation in change.old_relations:
+                            if relation not in change.new_relations:
+                                potential_orphan_relations.add(relation)
+
+                if (self.cleanup_orphan_entities and potential_orphan_entities) or (
+                    self.cleanup_orphan_relations and potential_orphan_relations
+                ):
+                    logger.info(
+                        f"Checking for orphan entities/relations: "
+                        f"{len(potential_orphan_entities)} entities, {len(potential_orphan_relations)} relations"
+                    )
+
+                if self.cleanup_orphan_entities and potential_orphan_entities:
+                    for entity_name in potential_orphan_entities:
+                        if entity_name in all_entity_names:
+                            continue
+
+                        is_orphan = await check_entity_is_orphan(
+                            entity_name=entity_name,
+                            entity_chunks_storage=self.entity_chunks,
+                            chunk_manifest_storage=self.chunk_manifest,
+                            excluding_chunk_ids=deleted_chunk_ids_set,
+                        )
+                        if is_orphan:
+                            await cleanup_orphan_entity(
+                                entity_name=entity_name,
+                                graph_storage=self.chunk_entity_relation_graph,
+                                entity_vdb=self.entities_vdb,
+                                full_entities_storage=self.full_entities,
+                                entity_chunks_storage=self.entity_chunks,
+                            )
+
+                if self.cleanup_orphan_relations and potential_orphan_relations:
+                    for relation_key in potential_orphan_relations:
+                        if relation_key in all_relation_keys:
+                            continue
+
+                        is_orphan = await check_relation_is_orphan(
+                            relation_key=relation_key,
+                            relation_chunks_storage=self.relation_chunks,
+                            chunk_manifest_storage=self.chunk_manifest,
+                            excluding_chunk_ids=deleted_chunk_ids_set,
+                        )
+                        if is_orphan:
+                            await cleanup_orphan_relation(
+                                relation_key=relation_key,
+                                graph_storage=self.chunk_entity_relation_graph,
+                                relationships_vdb=self.relationships_vdb,
+                                full_relations_storage=self.full_relations,
+                                relation_chunks_storage=self.relation_chunks,
+                            )
+
+                new_doc_manifest = await create_document_manifest(
+                    doc_manifest_storage=self.doc_manifest,
+                    doc_id=doc_id,
+                    content=content,
+                    chunk_ids=list(chunks.keys()),
+                    file_path=file_path,
+                )
+                new_doc_manifest.entity_names = list(all_entity_names)
+                new_doc_manifest.relation_keys = list(all_relation_keys)
+                await tx.save_doc_manifest(new_doc_manifest)
+
+                await tx.commit()
+
+                return True, changes
+
+            except Exception as e:
+                logger.error(f"Error in incremental processing for {doc_id}: {e}")
+                raise
+
+        return False, None
