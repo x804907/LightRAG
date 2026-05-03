@@ -17,7 +17,12 @@ from typing import (
     AsyncIterator,
 )
 from .utils import EmbeddingFunc
-from .types import KnowledgeGraph
+from .types import (
+    KnowledgeGraph,
+    EvidenceTrace,
+    RetrievalRerankConfig,
+    QueryType,
+)
 from .constants import (
     DEFAULT_TOP_K,
     DEFAULT_CHUNK_TOP_K,
@@ -30,6 +35,27 @@ from .constants import (
     DEFAULT_OLLAMA_MODEL_SIZE,
     DEFAULT_OLLAMA_CREATED_AT,
     DEFAULT_OLLAMA_DIGEST,
+    DEFAULT_ENABLE_ADAPTIVE_WEIGHTS,
+    DEFAULT_ENABLE_CONTENT_DEDUP,
+    DEFAULT_ENABLE_EVIDENCE_TRACING,
+    DEFAULT_VECTOR_WEIGHT,
+    DEFAULT_ENTITY_WEIGHT,
+    DEFAULT_RELATION_WEIGHT,
+    DEFAULT_FACTOID_ENTITY_WEIGHT,
+    DEFAULT_FACTOID_RELATION_WEIGHT,
+    DEFAULT_FACTOID_VECTOR_WEIGHT,
+    DEFAULT_ANALYTICAL_ENTITY_WEIGHT,
+    DEFAULT_ANALYTICAL_RELATION_WEIGHT,
+    DEFAULT_ANALYTICAL_VECTOR_WEIGHT,
+    DEFAULT_SEMANTIC_VECTOR_WEIGHT,
+    DEFAULT_SEMANTIC_ENTITY_WEIGHT,
+    DEFAULT_SEMANTIC_RELATION_WEIGHT,
+    DEFAULT_MIN_SCORE_THRESHOLD,
+    DEFAULT_CONTENT_SIMILARITY_THRESHOLD,
+    DEFAULT_MAX_RETRIEVED_ITEMS,
+    DEFAULT_MAX_FINAL_ITEMS,
+    DEFAULT_ENABLE_SOURCE_DIVERSITY,
+    DEFAULT_DIVERSITY_PENALTY,
 )
 
 # use the .env that is inside the current folder
@@ -166,6 +192,76 @@ class QueryParam:
     """If True, includes reference list in the response for supported endpoints.
     This parameter controls whether the API response includes a references field
     containing citation information for the retrieved content.
+    """
+
+    enable_adaptive_retrieval: bool = (
+        os.getenv("ENABLE_ADAPTIVE_RETRIEVAL", str(DEFAULT_ENABLE_ADAPTIVE_WEIGHTS)).lower() == "true"
+    )
+    """If True, enables adaptive retrieval with query-type-specific weights.
+    When enabled, the system will classify the query type and adjust retrieval weights
+    for vector/entity/relation sources accordingly.
+    """
+
+    enable_evidence_tracing: bool = (
+        os.getenv("ENABLE_EVIDENCE_TRACING", str(DEFAULT_ENABLE_EVIDENCE_TRACING)).lower() == "true"
+    )
+    """If True, enables evidence tracing to track each evidence item's source, score,
+    hit reason, and whether it was kept or discarded during reranking.
+    """
+
+    enable_content_deduplication: bool = (
+        os.getenv("ENABLE_CONTENT_DEDUP", str(DEFAULT_ENABLE_CONTENT_DEDUP)).lower() == "true"
+    )
+    """If True, enables content-based deduplication of evidence items.
+    Similar or duplicate content will be detected and only the highest-scoring item kept.
+    """
+
+    min_score_threshold: float = float(
+        os.getenv("MIN_SCORE_THRESHOLD", str(DEFAULT_MIN_SCORE_THRESHOLD))
+    )
+    """Minimum score threshold for evidence items. Items below this threshold will be discarded.
+    Applied after scoring and before final token truncation.
+    """
+
+    content_similarity_threshold: float = float(
+        os.getenv("CONTENT_SIMILARITY_THRESHOLD", str(DEFAULT_CONTENT_SIMILARITY_THRESHOLD))
+    )
+    """Similarity threshold for content deduplication. Items with similarity >= this threshold
+    will be considered duplicates.
+    """
+
+    max_retrieved_items: int = int(
+        os.getenv("MAX_RETRIEVED_ITEMS", str(DEFAULT_MAX_RETRIEVED_ITEMS))
+    )
+    """Maximum number of evidence items to collect before reranking.
+    Acts as a safety limit to prevent excessive processing.
+    """
+
+    max_final_items: int = int(
+        os.getenv("MAX_FINAL_ITEMS", str(DEFAULT_MAX_FINAL_ITEMS))
+    )
+    """Maximum number of evidence items to keep after reranking and filtering.
+    This is applied before token-based truncation.
+    """
+
+    enable_source_diversity: bool = (
+        os.getenv("ENABLE_SOURCE_DIVERSITY", str(DEFAULT_ENABLE_SOURCE_DIVERSITY)).lower() == "true"
+    )
+    """If True, applies source diversity penalty during reranking to ensure
+    balanced representation from vector/entity/relation sources.
+    """
+
+    diversity_penalty: float = float(
+        os.getenv("DIVERSITY_PENALTY", str(DEFAULT_DIVERSITY_PENALTY))
+    )
+    """Penalty factor for source diversity. Higher values encourage more diversity
+    between sources. Applied as (1 - count * penalty) per source occurrence.
+    """
+
+    retrieval_rerank_config: Optional[RetrievalRerankConfig] = None
+    """Optional fully customized retrieval rerank configuration.
+    If provided, overrides the individual parameter settings above.
+    Allows complete control over weight assignments and thresholds.
     """
 
 
@@ -908,12 +1004,14 @@ class QueryResult:
         response_iterator: Streaming response iterator for streaming responses
         raw_data: Complete structured data including references and metadata
         is_streaming: Whether this is a streaming result
+        evidence_trace: Detailed evidence tracing information (if enabled)
     """
 
     content: Optional[str] = None
     response_iterator: Optional[AsyncIterator[str]] = None
     raw_data: Optional[Dict[str, Any]] = None
     is_streaming: bool = False
+    evidence_trace: Optional[EvidenceTrace] = None
 
     @property
     def reference_list(self) -> List[Dict[str, str]]:
@@ -940,6 +1038,20 @@ class QueryResult:
             return self.raw_data.get("metadata", {})
         return {}
 
+    @property
+    def query_type(self) -> Optional[str]:
+        """Get the classified query type from evidence trace."""
+        if self.evidence_trace and self.evidence_trace.query_type:
+            return self.evidence_trace.query_type.value
+        return None
+
+    @property
+    def evidence_summary(self) -> Optional[Dict[str, Any]]:
+        """Get a summary of evidence tracing information."""
+        if self.evidence_trace:
+            return self.evidence_trace.get_summary()
+        return None
+
 
 @dataclass
 class QueryContextResult:
@@ -949,12 +1061,28 @@ class QueryContextResult:
     Attributes:
         context: LLM context string
         raw_data: Complete structured data including reference_list
+        evidence_trace: Detailed evidence tracing information (if enabled)
     """
 
     context: str
     raw_data: Dict[str, Any]
+    evidence_trace: Optional[EvidenceTrace] = None
 
     @property
     def reference_list(self) -> List[Dict[str, str]]:
         """Convenient property to extract reference list from raw_data."""
         return self.raw_data.get("data", {}).get("references", [])
+
+    @property
+    def query_type(self) -> Optional[str]:
+        """Get the classified query type from evidence trace."""
+        if self.evidence_trace and self.evidence_trace.query_type:
+            return self.evidence_trace.query_type.value
+        return None
+
+    @property
+    def evidence_summary(self) -> Optional[Dict[str, Any]]:
+        """Get a summary of evidence tracing information."""
+        if self.evidence_trace:
+            return self.evidence_trace.get_summary()
+        return None

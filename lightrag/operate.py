@@ -68,6 +68,21 @@ from lightrag.constants import (
     DEFAULT_ENTITY_NAME_MAX_LENGTH,
 )
 from lightrag.kg.shared_storage import get_storage_keyed_lock
+from lightrag.retrieval_rerank import (
+    AdaptiveRetrievalReranker,
+    RetrievalRerankConfig,
+    EvidenceSource,
+    DiscardReason,
+    classify_query_type,
+    compute_retrieval_weights,
+    deduplicate_evidence,
+    rerank_evidence,
+    build_evidence_item_from_entity,
+    build_evidence_item_from_relation,
+    build_evidence_item_from_chunk,
+    trace_to_dict,
+    evidence_to_dict,
+)
 import time
 from dotenv import load_dotenv
 
@@ -3255,7 +3270,9 @@ async def kg_query(
     # Return different content based on query parameters
     if query_param.only_need_context and not query_param.only_need_prompt:
         return QueryResult(
-            content=context_result.context, raw_data=context_result.raw_data
+            content=context_result.context,
+            raw_data=context_result.raw_data,
+            evidence_trace=context_result.evidence_trace,
         )
 
     user_prompt = f"\n\n{query_param.user_prompt}" if query_param.user_prompt else "n/a"
@@ -3277,7 +3294,11 @@ async def kg_query(
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
-        return QueryResult(content=prompt_content, raw_data=context_result.raw_data)
+        return QueryResult(
+            content=prompt_content,
+            raw_data=context_result.raw_data,
+            evidence_trace=context_result.evidence_trace,
+        )
 
     # Call LLM
     tokenizer: Tokenizer = global_config["tokenizer"]
@@ -3361,13 +3382,18 @@ async def kg_query(
                 .strip()
             )
 
-        return QueryResult(content=response, raw_data=context_result.raw_data)
+        return QueryResult(
+            content=response,
+            raw_data=context_result.raw_data,
+            evidence_trace=context_result.evidence_trace,
+        )
     else:
         # Streaming response (AsyncIterator)
         return QueryResult(
             response_iterator=response,
             raw_data=context_result.raw_data,
             is_streaming=True,
+            evidence_trace=context_result.evidence_trace,
         )
 
 
@@ -4235,6 +4261,104 @@ async def _build_context_str(
     return result, final_data
 
 
+def _build_retrieval_rerank_config(query_param: QueryParam) -> RetrievalRerankConfig:
+    """
+    Build RetrievalRerankConfig from QueryParam.
+
+    This function creates a configuration object for the retrieval reranker
+    based on the query parameters.
+    """
+    if query_param.retrieval_rerank_config:
+        return query_param.retrieval_rerank_config
+
+    return RetrievalRerankConfig(
+        enable_adaptive_weights=query_param.enable_adaptive_retrieval,
+        enable_content_deduplication=query_param.enable_content_deduplication,
+        enable_evidence_tracing=query_param.enable_evidence_tracing,
+        min_score_threshold=query_param.min_score_threshold,
+        content_similarity_threshold=query_param.content_similarity_threshold,
+        max_retrieved_items=query_param.max_retrieved_items,
+        max_final_items=query_param.max_final_items,
+        enable_source_diversity=query_param.enable_source_diversity,
+        diversity_penalty=query_param.diversity_penalty,
+    )
+
+
+async def _build_evidence_from_search_results(
+    search_result: dict[str, Any],
+    query: str,
+    query_type: "QueryType",
+    weights: dict[str, float],
+    config: RetrievalRerankConfig,
+    evidence_trace: Optional["EvidenceTrace"] = None,
+) -> list:
+    """
+    Build evidence items from raw search results (entities, relations, vector chunks).
+
+    Args:
+        search_result: Raw search results from _perform_kg_search
+        query: Original query string
+        query_type: Classified query type
+        weights: Adaptive retrieval weights
+        config: Retrieval rerank configuration
+        evidence_trace: Optional evidence trace for recording
+
+    Returns:
+        List of EvidenceItem objects
+    """
+    evidence_items = []
+
+    final_entities = search_result.get("final_entities", [])
+    for i, entity in enumerate(final_entities):
+        retrieval_score = entity.get("_score", 0.5 + (len(final_entities) - i) * 0.01)
+        item = build_evidence_item_from_entity(
+            entity=entity,
+            retrieval_score=retrieval_score,
+            query_type=query_type,
+            weights=weights,
+            rank=i + 1,
+        )
+        evidence_items.append(item)
+        if evidence_trace and config.enable_evidence_tracing:
+            evidence_trace.add_evidence(item)
+
+    final_relations = search_result.get("final_relations", [])
+    for i, relation in enumerate(final_relations):
+        retrieval_score = relation.get("_score", 0.5 + (len(final_relations) - i) * 0.01)
+        item = build_evidence_item_from_relation(
+            relation=relation,
+            retrieval_score=retrieval_score,
+            query_type=query_type,
+            weights=weights,
+            rank=i + 1,
+        )
+        evidence_items.append(item)
+        if evidence_trace and config.enable_evidence_tracing:
+            evidence_trace.add_evidence(item)
+
+    vector_chunks = search_result.get("vector_chunks", [])
+    for i, chunk in enumerate(vector_chunks):
+        retrieval_score = chunk.get("_score", chunk.get("rerank_score"))
+        item = build_evidence_item_from_chunk(
+            chunk=chunk,
+            retrieval_score=retrieval_score,
+            query_type=query_type,
+            weights=weights,
+            source_type=EvidenceSource.VECTOR,
+            rank=i + 1,
+        )
+        evidence_items.append(item)
+        if evidence_trace and config.enable_evidence_tracing:
+            evidence_trace.add_evidence(item)
+
+    logger.info(
+        f"Built {len(evidence_items)} evidence items: "
+        f"{len(final_entities)} entities, {len(final_relations)} relations, {len(vector_chunks)} chunks"
+    )
+
+    return evidence_items
+
+
 # Now let's update the old _build_query_context to use the new architecture
 async def _build_query_context(
     query: str,
@@ -4251,12 +4375,55 @@ async def _build_query_context(
     Main query context building function using the new 4-stage architecture:
     1. Search -> 2. Truncate -> 3. Merge chunks -> 4. Build LLM context
 
-    Returns unified QueryContextResult containing both context and raw_data.
+    With optional adaptive retrieval reranking and evidence tracing:
+    - Query type classification
+    - Adaptive retrieval weights
+    - Evidence item scoring
+    - Intelligent deduplication
+    - Source diversity reranking
+    - Complete evidence tracing
+
+    Returns unified QueryContextResult containing both context, raw_data, and evidence_trace.
     """
 
     if not query:
         logger.warning("Query is empty, skipping context building")
         return None
+
+    config = _build_retrieval_rerank_config(query_param)
+    evidence_trace = None
+    query_type = None
+    weights = {
+        "vector": config.vector_weight,
+        "entity": config.entity_weight,
+        "relation": config.relation_weight,
+    }
+
+    reranker = None
+    if config.enable_adaptive_weights or config.enable_evidence_tracing:
+        reranker = AdaptiveRetrievalReranker(config)
+        reranker.start()
+
+        hl_keywords_list = hl_keywords.split(", ") if hl_keywords else []
+        ll_keywords_list = ll_keywords.split(", ") if ll_keywords else []
+
+        query_type, confidence, weights = reranker.classify_query(
+            query=query,
+            hl_keywords=hl_keywords_list,
+            ll_keywords=ll_keywords_list,
+        )
+
+        if config.enable_evidence_tracing:
+            evidence_trace = reranker.create_evidence_trace(
+                query_type=query_type,
+                confidence=confidence,
+                weights=weights,
+            )
+
+        logger.info(
+            f"Adaptive retrieval enabled: query_type={query_type.value if query_type else 'unknown'}, "
+            f"weights={weights}"
+        )
 
     # Stage 1: Pure search
     search_result = await _perform_kg_search(
@@ -4346,6 +4513,42 @@ async def _build_query_context(
         "final_chunks_count": len(raw_data.get("data", {}).get("chunks", [])),
     }
 
+    if reranker is not None and evidence_trace is not None and query_type is not None:
+        evidence_items = await _build_evidence_from_search_results(
+            search_result=search_result,
+            query=query,
+            query_type=query_type,
+            weights=weights,
+            config=config,
+            evidence_trace=evidence_trace,
+        )
+
+        if evidence_items and config.enable_content_deduplication:
+            deduplicated = deduplicate_evidence(
+                evidence_list=evidence_items,
+                config=config,
+                evidence_trace=evidence_trace,
+            )
+        else:
+            deduplicated = evidence_items
+
+        final_evidence = rerank_evidence(
+            evidence_list=deduplicated,
+            query_type=query_type,
+            config=config,
+            evidence_trace=evidence_trace,
+        )
+
+        reranker.finalize_trace(evidence_trace, final_evidence)
+
+        if config.enable_evidence_tracing:
+            raw_data["metadata"]["evidence_trace"] = trace_to_dict(evidence_trace)
+            raw_data["metadata"]["evidence_summary"] = evidence_trace.get_summary()
+
+            logger.info(
+                f"Evidence tracing complete: {evidence_trace.get_summary()}"
+            )
+
     logger.debug(
         f"[_build_query_context] Context length: {len(context) if context else 0}"
     )
@@ -4353,7 +4556,11 @@ async def _build_query_context(
         f"[_build_query_context] Raw data entities: {len(raw_data.get('data', {}).get('entities', []))}, relationships: {len(raw_data.get('data', {}).get('relationships', []))}, chunks: {len(raw_data.get('data', {}).get('chunks', []))}"
     )
 
-    return QueryContextResult(context=context, raw_data=raw_data)
+    return QueryContextResult(
+        context=context,
+        raw_data=raw_data,
+        evidence_trace=evidence_trace,
+    )
 
 
 async def _get_node_data(
@@ -5104,8 +5311,86 @@ async def naive_query(
         reference_list_str=reference_list_str,
     )
 
+    naive_evidence_trace = None
+    if query_param.enable_evidence_tracing or query_param.enable_adaptive_retrieval:
+        config = _build_retrieval_rerank_config(query_param)
+        reranker = AdaptiveRetrievalReranker(config)
+        reranker.start()
+
+        query_type, confidence, weights = reranker.classify_query(
+            query=query,
+            hl_keywords=[],
+            ll_keywords=[],
+        )
+
+        naive_evidence_trace = reranker.create_evidence_trace(
+            query_type=query_type,
+            confidence=confidence,
+            weights=weights,
+        )
+
+        for i, chunk in enumerate(chunks):
+            item = build_evidence_item_from_chunk(
+                chunk=chunk,
+                retrieval_score=chunk.get("_score", chunk.get("rerank_score")),
+                query_type=query_type,
+                weights=weights,
+                source_type=EvidenceSource.NAIVE,
+                rank=i + 1,
+            )
+            naive_evidence_trace.add_evidence(item)
+
+        if config.enable_content_deduplication and chunks:
+            evidence_items = [
+                build_evidence_item_from_chunk(
+                    chunk=chunk,
+                    retrieval_score=chunk.get("_score", chunk.get("rerank_score")),
+                    query_type=query_type,
+                    weights=weights,
+                    source_type=EvidenceSource.NAIVE,
+                    rank=i + 1,
+                )
+                for i, chunk in enumerate(chunks)
+            ]
+            deduplicated = deduplicate_evidence(
+                evidence_list=evidence_items,
+                config=config,
+                evidence_trace=naive_evidence_trace,
+            )
+            final_evidence = rerank_evidence(
+                evidence_list=deduplicated,
+                query_type=query_type,
+                config=config,
+                evidence_trace=naive_evidence_trace,
+            )
+            reranker.finalize_trace(naive_evidence_trace, final_evidence)
+        else:
+            all_items = []
+            for i, chunk in enumerate(chunks):
+                item = build_evidence_item_from_chunk(
+                    chunk=chunk,
+                    retrieval_score=chunk.get("_score", chunk.get("rerank_score")),
+                    query_type=query_type,
+                    weights=weights,
+                    source_type=EvidenceSource.NAIVE,
+                    rank=i + 1,
+                )
+                all_items.append(item)
+            reranker.finalize_trace(naive_evidence_trace, all_items)
+
+        raw_data["metadata"]["evidence_trace"] = trace_to_dict(naive_evidence_trace)
+        raw_data["metadata"]["evidence_summary"] = naive_evidence_trace.get_summary()
+
+        logger.info(
+            f"Naive query evidence tracing complete: {naive_evidence_trace.get_summary()}"
+        )
+
     if query_param.only_need_context and not query_param.only_need_prompt:
-        return QueryResult(content=context_content, raw_data=raw_data)
+        return QueryResult(
+            content=context_content,
+            raw_data=raw_data,
+            evidence_trace=naive_evidence_trace,
+        )
 
     sys_prompt = sys_prompt_template.format(
         response_type=query_param.response_type,
@@ -5117,7 +5402,11 @@ async def naive_query(
 
     if query_param.only_need_prompt:
         prompt_content = "\n\n".join([sys_prompt, "---User Query---", user_query])
-        return QueryResult(content=prompt_content, raw_data=raw_data)
+        return QueryResult(
+            content=prompt_content,
+            raw_data=raw_data,
+            evidence_trace=naive_evidence_trace,
+        )
 
     # Handle cache
     args_hash = compute_args_hash(
@@ -5189,9 +5478,16 @@ async def naive_query(
                 .strip()
             )
 
-        return QueryResult(content=response, raw_data=raw_data)
+        return QueryResult(
+            content=response,
+            raw_data=raw_data,
+            evidence_trace=naive_evidence_trace,
+        )
     else:
         # Streaming response (AsyncIterator)
         return QueryResult(
-            response_iterator=response, raw_data=raw_data, is_streaming=True
+            response_iterator=response,
+            raw_data=raw_data,
+            is_streaming=True,
+            evidence_trace=naive_evidence_trace,
         )
